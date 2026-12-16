@@ -1,0 +1,10 @@
+# 점검 결과와 기준 목록에는 집 안 기기의 IP·MAC 주소가 담기므로 올리지 않습니다.
+known_devices.json
+audit_reports/
+*.log
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
