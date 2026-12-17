@@ -641,7 +641,9 @@ def send_webhook(webhook_url: str, message: str) -> tuple[bool, str]:
             return (200 <= resp.status < 300), f"HTTP {resp.status}"
     except urllib.error.HTTPError as exc:
         code = exc.code
-        exc.close()
+        if getattr(exc, "fp", None) is not None:
+            with contextlib.suppress(Exception):
+                exc.close()
         return False, f"HTTP {code}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
