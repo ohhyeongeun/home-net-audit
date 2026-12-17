@@ -816,15 +816,37 @@ def compare_with_baseline(
 
 
 def allocate_report_path(report_dir: Path, file_ts: str) -> Path:
-    """같은 초에 여러 번 실행해도 리포트 파일명이 겹치지 않도록 고유 경로를 할당합니다."""
-    candidate = report_dir / f"net_audit_{file_ts}.txt"
-    if not candidate.exists() and not candidate.with_suffix(".json").exists():
-        return candidate
-    for seq in range(1, 100):
-        candidate = report_dir / f"net_audit_{file_ts}_{seq:02d}.txt"
-        if not candidate.exists() and not candidate.with_suffix(".json").exists():
-            return candidate
-    raise RuntimeError("같은 시각에 너무 많은 리포트가 생성되어 파일명을 할당할 수 없습니다.")
+    """같은 초에 여러 번 실행해도 리포트 파일명이 겹치지 않도록 고유 경로를 할당합니다.
+
+    보관 개수 관리로 삭제되어 빈 낮은 번호를 재사용하면, 최신 리포트가
+    파일명 정렬상 가장 오래된 것으로 보여 바로 삭제될 수 있습니다. 그래서
+    같은 시각의 기존 리포트 중 가장 큰 번호 다음을 할당해 파일명 순서가
+    생성 순서를 그대로 따르게 합니다(접미사 없음 = 0번).
+    """
+    prefix = f"net_audit_{file_ts}"
+    pattern = re.compile(rf"^{re.escape(prefix)}(?:_(\d{{2}}))?\.(?:txt|json)$")
+    used: set[int] = set()
+    if report_dir.is_dir():
+        for entry in report_dir.iterdir():
+            match = pattern.fullmatch(entry.name)
+            if match:
+                used.add(int(match.group(1)) if match.group(1) else 0)
+    if not used:
+        return report_dir / f"{prefix}.txt"
+    seq = max(used) + 1
+    if seq > 99:
+        # 번호가 99까지 찼으면 빈 번호를 재사용합니다. 이 경우에도
+        # prune_old_reports가 같은 시각 안에서는 수정 시각으로 순서를
+        # 판단하므로 최신 리포트가 삭제되지 않습니다.
+        free = [s for s in range(100) if s not in used]
+        if not free:
+            raise RuntimeError(
+                "같은 시각에 너무 많은 리포트가 생성되어 파일명을 할당할 수 없습니다."
+            )
+        seq = free[0]
+    if seq == 0:
+        return report_dir / f"{prefix}.txt"
+    return report_dir / f"{prefix}_{seq:02d}.txt"
 
 
 def prune_old_reports(report_dir: Path, keep: int) -> list[Path]:
@@ -840,7 +862,17 @@ def prune_old_reports(report_dir: Path, keep: int) -> list[Path]:
             continue
         grouped.setdefault(match.group(1), []).append(entry)
 
-    stems = sorted(grouped.keys())
+    def creation_order(item: tuple[str, list[Path]]) -> tuple[str, int, str]:
+        stem, paths = item
+        mtime_ns = 0
+        for file_path in paths:
+            with contextlib.suppress(OSError):
+                mtime_ns = max(mtime_ns, file_path.stat().st_mtime_ns)
+        # 파일명의 시각이 다르면 그 순서대로, 같은 초 안에서는 접미사 번호가
+        # 재사용됐을 수 있으므로 실제 수정 시각 순으로 판단합니다.
+        return (stem[len("net_audit_") : len("net_audit_") + 15], mtime_ns, stem)
+
+    stems = [stem for stem, _ in sorted(grouped.items(), key=creation_order)]
     if len(stems) <= keep:
         return []
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import ipaddress
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -406,6 +407,46 @@ class ReportRetentionTests(unittest.TestCase):
             p2.write_text("second", encoding="utf-8")
             self.assertEqual(p1.name, "net_audit_20261217_090000.txt")
             self.assertEqual(p2.name, "net_audit_20261217_090000_01.txt")
+
+    def test_rotation_same_second_keep_one_retains_newest_report(self) -> None:
+        # 같은 초에 세 번 실행하고 1개만 보관하면, 두 번째 실행에서 삭제된
+        # 접미사 없는 파일명을 세 번째(최신) 리포트가 재사용해 파일명
+        # 정렬상 가장 오래된 것으로 보여 삭제되는 일이 없어야 합니다.
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            allocated = []
+            for i in (1, 2, 3):
+                p = hna.allocate_report_path(d, "20261217_090000")
+                allocated.append(p.name)
+                p.write_text(f"run{i}", encoding="utf-8")
+                hna.prune_old_reports(d, keep=1)
+            self.assertEqual(
+                allocated,
+                [
+                    "net_audit_20261217_090000.txt",
+                    "net_audit_20261217_090000_01.txt",
+                    "net_audit_20261217_090000_02.txt",
+                ],
+            )
+            remaining = sorted(d.iterdir())
+            self.assertEqual([p.name for p in remaining], ["net_audit_20261217_090000_02.txt"])
+            self.assertEqual(remaining[0].read_text(encoding="utf-8"), "run3")
+
+    def test_prune_same_second_reused_name_keeps_newest_by_mtime(self) -> None:
+        # 이미 재사용된 파일명이 있어도 같은 초 안에서는 수정 시각이
+        # 가장 최근인 리포트를 남겨야 합니다.
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            older = d / "net_audit_20261217_090000_01.txt"
+            newer = d / "net_audit_20261217_090000.txt"
+            older.write_text("older", encoding="utf-8")
+            newer.write_text("newer", encoding="utf-8")
+            os.utime(older, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(newer, ns=(2_000_000_000, 2_000_000_000))
+
+            removed = hna.prune_old_reports(d, keep=1)
+            self.assertEqual([p.name for p in removed], [older.name])
+            self.assertEqual(newer.read_text(encoding="utf-8"), "newer")
 
     def test_prune_old_reports_keeps_newest_pairs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
