@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "home-net-audit"
+version = "1.2.0"
+description = "가정용 사설 네트워크 미인가 기기·오픈 포트 자동 보안 점검 CLI (표준 라이브러리 전용)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+home-net-audit = "home_net_audit:main"
+
+[tool.setuptools]
+py-modules = ["home_net_audit"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "FURB", "RUF"]
