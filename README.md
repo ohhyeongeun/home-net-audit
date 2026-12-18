@@ -1,3 +1,5 @@
+[한국어](README.md) | [English](README.en.md)
+
 # home-net-audit
 
 Windows, macOS, Linux, NAS 및 라즈베리파이 환경에서 **별도 패키지 설치 없이 Python 3 기본 라이브러리만으로** 가정용 네트워크의 미인가 기기와 오픈 포트를 자동 점검하는 경량 보안 감사 도구입니다.
