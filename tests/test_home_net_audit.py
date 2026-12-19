@@ -136,19 +136,39 @@ class BaselineTests(unittest.TestCase):
         again = hna.compare_with_baseline(devices, b, self.TS)
         self.assertFalse(again["has_alert"])
 
-    def test_corrupt_baseline_is_treated_as_empty(self):
+    def test_corrupt_baseline_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "known.json"
             path.write_text("{broken", encoding="utf-8")
-            self.assertEqual(hna.load_baseline(path), {})
+            with self.assertRaises(hna.BaselineCorruptError):
+                hna.load_baseline(path)
             path.write_text("[1, 2]", encoding="utf-8")
-            self.assertEqual(hna.load_baseline(path), {})
+            with self.assertRaises(hna.BaselineCorruptError):
+                hna.load_baseline(path)
+
+    def test_save_baseline_is_atomic_and_restrictive_on_posix(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "known.json"
+            hna.save_baseline(path, {"AA:BB:CC:DD:EE:FF": {"last_ip": "192.168.0.2"}})
+            self.assertEqual(hna.load_baseline(path)["AA:BB:CC:DD:EE:FF"]["last_ip"], "192.168.0.2")
+            if os.name == "posix":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 class WebhookTests(unittest.TestCase):
     def test_only_https_allowed(self):
         self.assertEqual(hna.validate_webhook_url(" https://hooks.slack.com/services/x "), "https://hooks.slack.com/services/x")
-        for bad in ["http://hooks.slack.com/x", "file:///etc/passwd", "https://", "ftp://a/b"]:
+        for bad in [
+            "http://hooks.slack.com/x",
+            "file:///etc/passwd",
+            "https://",
+            "ftp://a/b",
+            "https://localhost/hook",
+            "https://127.0.0.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/hook",
+        ]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 hna.validate_webhook_url(bad)
 
@@ -205,6 +225,17 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             rc, _ = self.run_main(tmp, ports_by_ip={"192.168.0.1": [80], "192.168.0.10": [], "192.168.0.66": [23]})
             self.assertEqual(rc, 0)
+
+    def test_corrupt_baseline_refuses_auto_trust_without_init(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline_file = Path(tmp) / "known.json"
+            baseline_file.write_text("{corrupt", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc, _ = self.run_main(tmp)
+            self.assertEqual(rc, 1)
+            self.assertIn("손상", err.getvalue())
+            self.assertEqual(baseline_file.read_text(encoding="utf-8"), "{corrupt")
 
 
 if __name__ == "__main__":
