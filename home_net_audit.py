@@ -44,6 +44,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -258,7 +259,7 @@ def scan_host_ports(
 ) -> List[int]:
     """단일 호스트의 지정 포트 목록을 병렬 점검합니다."""
     open_ports: List[int] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(ports) or 1)) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ports) or 1)) as ex:
         future_map = {ex.submit(check_port, ip_str, p, timeout): p for p in ports}
         for future in concurrent.futures.as_completed(future_map):
             port = future_map[future]
@@ -274,41 +275,100 @@ def fetch_public_ip(timeout: float = 4.0) -> Optional[str]:
     """현재 네트워크의 외부 공인 IP를 조회합니다."""
     req = urllib.request.Request(
         "https://api.ipify.org?format=json",
-        headers={"User-Agent": "home-net-audit/1.0"},
+        headers={"User-Agent": f"home-net-audit/{__version__}"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read(4096).decode("utf-8"))
             return str(data.get("ip", "")).strip() or None
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
         return None
 
 
+class BaselineCorruptError(ValueError):
+    """기준 기기 목록 파일이 손상되었을 때 발생합니다."""
+
+
 def load_baseline(path: Path) -> Dict[str, dict]:
-    """저장된 기준 기기 목록(known_devices.json)을 불러옵니다."""
+    """저장된 기준 기기 목록(known_devices.json)을 불러옵니다.
+
+    파일이 존재하지만 JSON 형식이 손상되었거나 객체(dict)가 아닌 경우
+    미인가 기기가 자동 신뢰되지 않도록 BaselineCorruptError를 발생시킵니다.
+    """
     if not path.exists():
         return {}
     try:
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BaselineCorruptError(
+            f"기준 목록 파일({path})을 읽을 수 없거나 JSON이 손상되었습니다. "
+            "파일을 복구하거나 --init 으로 명시적으로 재생성하세요."
+        ) from exc
+    if not isinstance(data, dict):
+        raise BaselineCorruptError(
+            f"기준 목록 파일({path})의 형식이 올바르지 않습니다(JSON 객체 필요). "
+            "--init 으로 명시적으로 재생성하세요."
+        )
+    return data
 
 
 def save_baseline(path: Path, baseline: Dict[str, dict]) -> None:
-    """기준 기기 목록을 JSON 파일로 저장합니다."""
+    """기준 기기 목록을 임시 파일에 기록한 뒤 원자적으로 교체합니다."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(baseline, f, ensure_ascii=False, indent=2, sort_keys=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            json.dump(baseline, f, ensure_ascii=False, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _is_forbidden_webhook_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
 
 
 def validate_webhook_url(webhook_url: str) -> str:
-    """웹훅 주소는 https만 허용합니다(점검 결과가 평문으로 새지 않도록)."""
-    parsed = urllib.parse.urlsplit(webhook_url.strip())
-    if parsed.scheme != "https" or not parsed.hostname:
+    """웹훅 주소는 외부 공인 호스트의 https만 허용합니다."""
+    cleaned = webhook_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    hostname = (parsed.hostname or "").strip().lower()
+    if parsed.scheme != "https" or not hostname:
         raise ValueError("웹훅 URL은 https:// 로 시작해야 합니다.")
-    return webhook_url.strip()
+    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith((".local", ".internal")):
+        raise ValueError("웹훅 URL에 내부 호스트를 사용할 수 없습니다.")
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and _is_forbidden_webhook_ip(ip_obj):
+        raise ValueError("웹훅 URL에 사설·루프백·링크로컬 IP를 사용할 수 없습니다.")
+    return cleaned
 
 
 def redact_url(url: str) -> str:
@@ -317,8 +377,25 @@ def redact_url(url: str) -> str:
     return f"{parsed.scheme}://{parsed.hostname or ''}/..."
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Webhook redirects are disabled", headers, fp)
+
+
 def send_webhook(webhook_url: str, message: str) -> Tuple[bool, str]:
     """Discord/Slack 및 일반 JSON 웹훅으로 요약 알림을 전송합니다."""
+    parsed = urllib.parse.urlsplit(webhook_url)
+    hostname = parsed.hostname or ""
+    port = parsed.port or 443
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        for _, _, _, _, sockaddr in infos:
+            ip_obj = ipaddress.ip_address(sockaddr[0])
+            if _is_forbidden_webhook_ip(ip_obj):
+                return False, f"Blocked non-public webhook target ({redact_url(webhook_url)})"
+    except OSError as exc:
+        return False, f"DNS resolution failed ({redact_url(webhook_url)}): {type(exc).__name__}"
+
     # Discord는 content, Slack은 text 필드를 사용하므로 두 필드를 모두 포함
     payload = json.dumps(
         {"text": message, "content": message[:1900]},
@@ -329,18 +406,18 @@ def send_webhook(webhook_url: str, message: str) -> Tuple[bool, str]:
         data=payload,
         headers={
             "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "home-net-audit/1.0",
+            "User-Agent": f"home-net-audit/{__version__}",
         },
         method="POST",
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with opener.open(req, timeout=8) as resp:
             return (200 <= resp.status < 300), f"HTTP {resp.status}"
     except urllib.error.HTTPError as exc:
         return False, f"HTTP {exc.code}"
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        return False, f"{type(exc).__name__}: {reason}".replace(webhook_url, redact_url(webhook_url))
+        return False, f"{type(exc).__name__} ({redact_url(webhook_url)})"
 
 
 def parse_ports(port_arg: Optional[str]) -> List[int]:
@@ -591,7 +668,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", help="텍스트 리포트와 함께 같은 이름의 .json 리포트도 저장")
     parser.add_argument("--no-public-ip", action="store_true", help="외부 공인 IP 조회를 생략하고 오프라인으로만 점검")
-    parser.add_argument("--webhook-url", help="이상 탐지 시 알림을 보낼 Slack/Discord 웹훅 URL (https만 허용)")
+    parser.add_argument("--webhook-url", help="이상 탐지 시 알림을 보낼 Slack/Discord 웹훅 URL (https만 허용; 미지정 시 HOME_NET_AUDIT_WEBHOOK_URL 환경변수 사용)")
     parser.add_argument("--always-notify", action="store_true", help="이상이 없을 때도 웹훅 알림 전송")
     parser.add_argument("--timeout", type=float, default=0.5, help="포트 점검 타임아웃(초, 0.1~10, 기본값: 0.5)")
     return parser
@@ -601,7 +678,7 @@ def collect_devices(
     all_ips: List[str], arp_map: Dict[str, str], local_ip: str, ports: List[int], timeout: float
 ) -> List[dict]:
     """발견한 IP마다 열린 포트와 호스트명을 모읍니다."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(all_ips) or 1)) as executor:
         port_futures = {executor.submit(scan_host_ports, ip, ports, timeout): ip for ip in all_ips}
         name_futures = {executor.submit(resolve_hostname, ip): ip for ip in all_ips}
         open_ports_by_ip = {port_futures[f]: f.result() for f in concurrent.futures.as_completed(port_futures)}
@@ -630,7 +707,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ports = parse_ports(args.ports)
         if not 0.1 <= args.timeout <= 10:
             raise ValueError("--timeout 은 0.1~10초 사이여야 합니다.")
-        webhook_url = validate_webhook_url(args.webhook_url) if args.webhook_url else None
+        raw_webhook = args.webhook_url or os.environ.get("HOME_NET_AUDIT_WEBHOOK_URL", "").strip()
+        webhook_url = validate_webhook_url(raw_webhook) if raw_webhook else None
         requested_net = ipaddress.IPv4Network(args.subnet, strict=False) if args.subnet else None
         if requested_net is not None:
             validate_scan_network(requested_net)
@@ -638,13 +716,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[오류] {exc}", file=sys.stderr)
         return 1
 
-    try:
-        local_ip, detected_net = detect_local_ip_and_subnet()
-    except (RuntimeError, OSError, ValueError) as exc:
-        if requested_net is None:
+    if requested_net is not None:
+        local_ip, detected_net = "", requested_net
+    else:
+        try:
+            local_ip, detected_net = detect_local_ip_and_subnet()
+        except (RuntimeError, OSError, ValueError) as exc:
             print(f"[오류] {exc}", file=sys.stderr)
             return 1
-        local_ip, detected_net = "", requested_net
 
     network = requested_net or detected_net
     try:
@@ -681,11 +760,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     devices = collect_devices(all_ips, arp_map, local_ip, ports, args.timeout)
 
     print("[*] 3/3 기준 목록과 대조 및 위험 분석 중...")
-    baseline = load_baseline(baseline_path)
     created_initial = False
-    if args.init or not baseline:
+    if args.init:
         baseline = build_baseline(devices, timestamp_str)
         created_initial = True
+    else:
+        try:
+            baseline = load_baseline(baseline_path)
+        except BaselineCorruptError as exc:
+            print(f"[오류] {exc}", file=sys.stderr)
+            return 1
+        if not baseline:
+            baseline = build_baseline(devices, timestamp_str)
+            created_initial = True
 
     result = compare_with_baseline(
         devices, baseline, timestamp_str, approve_all=args.approve_all, strict=args.strict
