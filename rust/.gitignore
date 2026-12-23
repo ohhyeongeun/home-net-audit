@@ -1,0 +1,9 @@
+/target
+known_devices.json
+audit_reports/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
