@@ -93,3 +93,7 @@ python3 -m unittest discover -s tests -v
 ## 라이선스
 
 이 프로젝트는 [MIT License](LICENSE)를 따릅니다.
+
+## Rust 구현
+
+Python판과 CLI·출력·종료 코드를 맞춘 병행 Rust 구현이 [`rust/`](rust/) 폴더에 있습니다. 빌드와 Python판과의 차이는 [rust/README.md](rust/README.md)를 참고하세요.

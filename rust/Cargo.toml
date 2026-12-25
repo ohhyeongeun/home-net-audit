@@ -1,0 +1,20 @@
+[package]
+name = "home-net-audit"
+version = "1.2.0"
+edition = "2021"
+description = "가정용 사설 네트워크 미인가 기기·오픈 포트 자동 보안 점검 CLI (Rust 구현)"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
